@@ -161,6 +161,9 @@ def _localize_bernini_config(config, config_dir):
     )
 
 
+_VAE_DTYPE = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[os.environ.get("BERNINI_VAE_DTYPE", "fp32")]
+
+
 def _prompt_clean(text: str) -> str:
     text = ftfy.fix_text(text)
     text = html.unescape(html.unescape(text))
@@ -169,7 +172,7 @@ def _prompt_clean(text: str) -> str:
 
 def _vae_encode(vae, x: torch.Tensor) -> torch.Tensor:
     """Encode `[1,C,T,H,W]` pixels into normalized VAE latents."""
-    latents = vae.encode(x).latent_dist.mode()
+    latents = vae.encode(x.to(vae.dtype)).latent_dist.mode().float()
     z = vae.config.z_dim
     mean = torch.tensor(vae.config.latents_mean, dtype=latents.dtype, device=latents.device).view(1, z, 1, 1, 1)
     std = torch.tensor(vae.config.latents_std, dtype=latents.dtype, device=latents.device).view(1, z, 1, 1, 1)
@@ -198,7 +201,7 @@ def _vae_decode(vae, latents: torch.Tensor):
     mean = torch.tensor(vae.config.latents_mean, device=latents.device, dtype=latents.dtype).view(1, z, 1, 1, 1)
     std = torch.tensor(vae.config.latents_std, device=latents.device, dtype=latents.dtype).view(1, z, 1, 1, 1)
     latents = latents * std + mean
-    video = vae.decode(latents, return_dict=False)[0]
+    video = vae.decode(latents, return_dict=False)[0].float()
     processor = VideoProcessor(vae_scale_factor=2 ** len(vae.temperal_downsample))
     return processor.postprocess_video(video, output_type="np")[0]
 
@@ -230,7 +233,7 @@ class BerniniRendererPipeline:
         tokenizer = AutoTokenizer.from_pretrained(
             config.wan22_base, subfolder="tokenizer", trust_remote_code=True
         )
-        vae = AutoencoderKLWan.from_pretrained(config.wan22_base, subfolder="vae", torch_dtype=torch.float32)
+        vae = AutoencoderKLWan.from_pretrained(config.wan22_base, subfolder="vae", torch_dtype=_VAE_DTYPE)
         vae.eval()
         vae.requires_grad_(False)
         model = BerniniRendererModel(config)
@@ -429,7 +432,7 @@ class BerniniPipeline:
         vae = AutoencoderKLWan.from_pretrained(
             config.vae_model_path,
             subfolder=config.vae_subfolder,
-            torch_dtype=torch.float32,
+            torch_dtype=_VAE_DTYPE,
         )
         vae.eval()
         vae.requires_grad_(False)

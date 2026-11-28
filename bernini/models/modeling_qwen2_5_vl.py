@@ -120,7 +120,11 @@ elif fa2_installed:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
     from flash_attn.bert_padding import unpad_input
 else:
-    raise ValueError(f"不能在fa2和fa3都不支持的情况下工作！！！！")
+    # R9700/ROCm port: flash-attn is not installed. The renderer-only pipeline never calls these;
+    # the planner (Qwen2.5-VL) paths that need them fail loudly at call time instead of at import.
+    def _no_flash(*args, **kwargs):
+        raise RuntimeError("flash-attn is not available: this planner attention path is not ported yet")
+    flash_attn_func = flash_attn_varlen_func = unpad_input = _no_flash
 
 if is_flash_attn_2_available() and IS_CUDA_AVAILABLE:
     from flash_attn.layers.rotary import apply_rotary_emb

@@ -18,10 +18,12 @@
 # sequence parallel, and latents that are patch-embedded by the caller.
 
 import math
+import os
 from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.attention import FeedForward
 from diffusers.models.attention_processor import Attention
@@ -51,9 +53,32 @@ from ..parallel import (
 
 
 def _apply_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    if _NORM_FUSED:  # R9700 port: same rotation without fp64 tensors in memory
+        out = _fused.rope(x, freqs)
+        if out is not None:
+            return out
     x_rotated = torch.view_as_complex(x.to(torch.float64).unflatten(3, (-1, 2)))
     x_out = torch.view_as_real(x_rotated * freqs).flatten(3, 4)
     return x_out.type_as(x)
+
+
+_NORM_NATIVE = os.environ.get("BERNINI_NORM_MODE", "fp32") == "native"
+_NORM_FUSED = os.environ.get("BERNINI_NORM_MODE", "fp32") == "fused"
+_FFN_CHUNK = int(os.environ.get("BERNINI_FFN_CHUNK", "16384"))
+_ATTN_QK = float(os.environ.get("BERNINI_ATTN_QK", "4.5e9"))
+if _NORM_FUSED:
+    import sys
+    sys.path.insert(0, (os.environ.get("BERNINI_R9700_ROOT") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+    from r9700 import fused as _fused
+
+
+def _ln(norm, x):
+    """LayerNorm in x's dtype (FP32LayerNorm would upcast to fp32 and back)."""
+    if isinstance(norm, nn.Identity):
+        return x
+    w = norm.weight.to(x.dtype) if norm.weight is not None else None
+    b = norm.bias.to(x.dtype) if norm.bias is not None else None
+    return F.layer_norm(x, norm.normalized_shape, w, b, norm.eps)
 
 
 class WanAttnProcessor2_0:
@@ -109,6 +134,32 @@ class WanAttnProcessor2_0:
 
         return query, key, value
 
+    def _self_attn_one_sample(self, attn, hidden_states, rotary_emb):
+        """R9700 port, one sample on one GPU: same math as the packed path, but q and k are written straight into
+        the [1, heads, tokens, head_dim] layout by the RoPE kernel, so SDPA does not copy them again."""
+        H = attn.heads
+        q = attn.to_q(hidden_states)
+        if attn.norm_q is not None:
+            q = attn.norm_q(q)
+        q = _fused.rope(q.unflatten(2, (H, -1)), rotary_emb, heads_first=True)
+        if q is None:
+            return None
+        k = attn.to_k(hidden_states)
+        if attn.norm_k is not None:
+            k = attn.norm_k(k)
+        k = _fused.rope(k.unflatten(2, (H, -1)), rotary_emb, heads_first=True)
+        v = attn.to_v(hidden_states).unflatten(2, (H, -1)).transpose(1, 2).contiguous()
+        n = q.shape[2]
+        step = max(4096, int(_ATTN_QK // max(n, 1)))
+        if step >= n:
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        else:
+            out = torch.empty_like(q)
+            for a in range(0, n, step):
+                out[:, :, a:a + step] = torch.nn.functional.scaled_dot_product_attention(q[:, :, a:a + step], k, v)
+        del q, k, v
+        return out.transpose(1, 2).flatten(2, 3)
+
     def __call__(
         self,
         attn: Attention,
@@ -128,6 +179,12 @@ class WanAttnProcessor2_0:
         max_seqlen_q_cross_cache=None,
     ) -> torch.Tensor:
         is_cross_attn = encoder_hidden_states is not None
+
+        if (_NORM_FUSED and not is_cross_attn and rotary_emb is not None and cu_seqlens_q_cache is not None
+                and len(cu_seqlens_q_cache) == 2 and not get_parallel_state().ulysses_enabled):
+            out = self._self_attn_one_sample(attn, hidden_states, rotary_emb)
+            if out is not None:
+                return attn.to_out[1](attn.to_out[0](out))
 
         query, key, value = self._project_qkv(
             attn, hidden_states, encoder_hidden_states, rotary_emb,
@@ -332,6 +389,14 @@ class WanTransformerBlock(nn.Module):
         origin_hidden_states_seq_len: Optional[int] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if _NORM_FUSED:
+            return self._forward_fused(
+                hidden_states, encoder_hidden_states, temb, rotary_emb, batch_image_vae_seqlen,
+                text_features_length, origin_hidden_states_seq_len, **kwargs)
+        if _NORM_NATIVE:
+            return self._forward_native(
+                hidden_states, encoder_hidden_states, temb, rotary_emb, batch_image_vae_seqlen,
+                text_features_length, origin_hidden_states_seq_len, **kwargs)
         scale_shift_table = self.scale_shift_table.float()
         if temb.dim() == 4:
             # per-token temb: [1, total_seq_len, 6, dim]
@@ -372,6 +437,90 @@ class WanTransformerBlock(nn.Module):
         ff_output = self.ffn(norm_hidden_states)
         hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(hidden_states)
         return hidden_states
+
+    def _forward_fused(self, hidden_states, encoder_hidden_states, temb, rotary_emb, batch_image_vae_seqlen,
+                       text_features_length, origin_hidden_states_seq_len, **kwargs):
+        """R9700 port: upstream math (fp32 norm / residual arithmetic), without fp32 activation tensors in memory."""
+        scale_shift_table = self.scale_shift_table.float()
+        if temb.dim() == 4:
+            combined = scale_shift_table.unsqueeze(1) + temb.float()
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = combined.unbind(dim=2)
+        else:
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+                scale_shift_table + temb.float()
+            ).chunk(6, dim=1)
+
+        def norm(m, x, scale=None, shift=None):
+            out = None
+            if not isinstance(m, nn.Identity):
+                out = _fused.ln_mod(x, m.weight, m.bias, m.eps, scale, shift)
+            if out is not None:
+                return out
+            y = m(x.float())
+            return (y if scale is None else y * (1 + scale) + shift).type_as(x)
+
+        def res(h, a, g):
+            out = _fused.res_gate(h, a if a.dtype == h.dtype else a.to(h.dtype), g) if a.dtype == h.dtype else None
+            return out if out is not None else (h.float() + a.float() * g).type_as(h)
+
+        norm_hidden_states = norm(self.norm1, hidden_states, scale_msa, shift_msa)
+        attn_output = self.attn1(hidden_states=norm_hidden_states, rotary_emb=rotary_emb,
+                                 batch_image_vae_seqlen=batch_image_vae_seqlen,
+                                 origin_hidden_states_seq_len=origin_hidden_states_seq_len, **kwargs)
+        hidden_states = res(hidden_states, attn_output, gate_msa)
+        norm_hidden_states = norm(self.norm2, hidden_states)
+        attn_output = self.attn2(hidden_states=norm_hidden_states, encoder_hidden_states=encoder_hidden_states,
+                                 batch_image_vae_seqlen=batch_image_vae_seqlen, text_features_length=text_features_length,
+                                 origin_hidden_states_seq_len=origin_hidden_states_seq_len, **kwargs)
+        hidden_states = hidden_states + attn_output
+        norm_hidden_states = norm(self.norm3, hidden_states, c_scale_msa, c_shift_msa)
+        return res(hidden_states, self._ffn_inplace(norm_hidden_states), c_gate_msa)
+
+    def _ffn_inplace(self, x):
+        net = self.ffn.net
+        act = net[0]
+        if len(net) != 3 or not hasattr(act, "proj") or not hasattr(act, "approximate"):
+            return self.ffn(x)
+        n = x.shape[1] if x.dim() == 3 else 0
+        if n <= _FFN_CHUNK:
+            h = act.proj(x)
+            h = torch._C._nn.gelu_(h, approximate=act.approximate)  # same values as F.gelu, no second [tokens, ffn_dim] tensor
+            return net[2](net[1](h))
+        out = None
+        for i in range(0, n, _FFN_CHUNK):
+            h = act.proj(x[:, i:i + _FFN_CHUNK])
+            h = torch._C._nn.gelu_(h, approximate=act.approximate)
+            y = net[2](net[1](h))
+            del h
+            if out is None:
+                out = torch.empty((x.shape[0], n, y.shape[-1]), dtype=y.dtype, device=y.device)
+            out[:, i:i + _FFN_CHUNK] = y
+        return out
+
+    def _forward_native(self, hidden_states, encoder_hidden_states, temb, rotary_emb, batch_image_vae_seqlen,
+                        text_features_length, origin_hidden_states_seq_len, **kwargs):
+        """R9700 port: same math as forward(), kept in the model dtype. Upstream round-trips every norm and residual
+        through fp32 tensors; on gfx1201 that is 2x the memory traffic for bandwidth-bound ops."""
+        d = hidden_states.dtype
+        if temb.dim() == 4:
+            combined = self.scale_shift_table.to(d).unsqueeze(1) + temb.to(d)
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = combined.unbind(dim=2)
+        else:
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+                self.scale_shift_table.float() + temb.float()
+            ).to(d).chunk(6, dim=1)
+        norm_hidden_states = torch.addcmul(shift_msa, _ln(self.norm1, hidden_states), 1 + scale_msa)
+        attn_output = self.attn1(hidden_states=norm_hidden_states, rotary_emb=rotary_emb,
+                                 batch_image_vae_seqlen=batch_image_vae_seqlen,
+                                 origin_hidden_states_seq_len=origin_hidden_states_seq_len, **kwargs)
+        hidden_states = torch.addcmul(hidden_states, attn_output, gate_msa)
+        norm_hidden_states = _ln(self.norm2, hidden_states)
+        attn_output = self.attn2(hidden_states=norm_hidden_states, encoder_hidden_states=encoder_hidden_states,
+                                 batch_image_vae_seqlen=batch_image_vae_seqlen, text_features_length=text_features_length,
+                                 origin_hidden_states_seq_len=origin_hidden_states_seq_len, **kwargs)
+        hidden_states = hidden_states + attn_output
+        norm_hidden_states = torch.addcmul(c_shift_msa, _ln(self.norm3, hidden_states), 1 + c_scale_msa)
+        return torch.addcmul(hidden_states, self.ffn(norm_hidden_states), c_gate_msa)
 
 
 class WanTransformer3DModel(ModelMixin, ConfigMixin):
@@ -482,7 +631,10 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             temb = slice_input_tensor_scale_grad(temb, dim=1)
             timestep_proj_indices = slice_input_tensor(timestep_proj_indices, dim=0)
 
-        timestep_proj = timestep_proj[timestep_proj_indices].unsqueeze(0)
+        if _NORM_FUSED and len(batch_image_vae_seqlen) == 1 and not get_parallel_state().ulysses_enabled:
+            timestep_proj = timestep_proj[:1].unsqueeze(0)  # _R9700_ONE_T: [1, 1, 6, dim], broadcast by the fused kernels
+        else:
+            timestep_proj = timestep_proj[timestep_proj_indices].unsqueeze(0)
 
         device = hidden_states.device
         cu_seqlens_q_cache = torch.zeros(len(batch_image_vae_seqlen) + 1, dtype=torch.int32, device=device)
@@ -548,10 +700,13 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             torch.arange(len(batch_image_vae_seqlen), device=timestep_proj.device),
             torch.tensor(batch_image_vae_seqlen, device=timestep_proj.device),
         )
-        temb = torch.cat(
-            [temb[i : i + 1].expand(seq_len, -1) for i, seq_len in enumerate(batch_image_vae_seqlen)],
-            dim=0,
-        ).unsqueeze(0)  # [1, total_tokens, dim]
+        if _NORM_FUSED and len(batch_image_vae_seqlen) == 1 and not get_parallel_state().ulysses_enabled:
+            temb = temb[:1].unsqueeze(0)  # _R9700_ONE_TEMB: [1, 1, dim]
+        else:
+            temb = torch.cat(
+                [temb[i : i + 1].expand(seq_len, -1) for i, seq_len in enumerate(batch_image_vae_seqlen)],
+                dim=0,
+            ).unsqueeze(0)  # [1, total_tokens, dim]
 
         # [1, seq, 1, head_dim] -> q/k layout
         rotary_emb = rotary_emb.transpose(1, 2)
@@ -576,9 +731,17 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
 
         # Output norm, projection.
         shift_table, scale_table = self.scale_shift_table.float().chunk(2, dim=1)
-        shift = shift_table + temb.float()
-        scale = scale_table + temb.float()
-        hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
+        _o = None
+        if _NORM_FUSED and len(batch_image_vae_seqlen) == 1 and hasattr(self.norm_out, "eps"):  # _R9700_ONE_T
+            _t1 = temb[:, :1].float()
+            _o = _fused.ln_mod(hidden_states, getattr(self.norm_out, "weight", None), getattr(self.norm_out, "bias", None),
+                               self.norm_out.eps, scale_table + _t1, shift_table + _t1)
+        if _o is not None:
+            hidden_states = _o
+        else:
+            shift = shift_table + temb.float()
+            scale = scale_table + temb.float()
+            hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
         hidden_states = self.proj_out(hidden_states)
 
         if get_parallel_state().ulysses_enabled:

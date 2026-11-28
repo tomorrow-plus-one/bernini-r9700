@@ -136,13 +136,53 @@ def _to_packed(x, shape):
     return rearrange(x, _UNPACK, t=shape[2], h=shape[3] // 2, w=shape[4] // 2, pt=1, ph=2, pw=2)
 
 
+import os as _os
+_EDIT_MASK_PATH = _os.environ.get("BERNINI_EDIT_MASK")
+_EDIT_DUMP = _os.environ.get("BERNINI_EDIT_DUMP")
+
+
+def _r9700_ql():
+    import sys
+    sys.path.insert(0, (_os.environ.get("BERNINI_R9700_ROOT") or _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))))
+    from r9700 import qlinear
+    return qlinear
+
+
+def _r9700_q(m):
+    if not _os.environ.get("BERNINI_QWEIGHT"):
+        return m
+    return _r9700_ql().quantize_blocks(m)
+
+
+def _r9700_cached(cls, base, subfolder, common):
+    if not (_os.environ.get("BERNINI_QWEIGHT") and _os.environ.get("BERNINI_QCACHE")):
+        return None
+    return _r9700_ql().load_cached(cls, base, subfolder, use_src_id_rotary_emb=common["use_src_id_rotary_emb"])
+
+
+_BLOCK_STREAM = _os.environ.get("BERNINI_BLOCK_STREAM") == "1"
+_EXPERT_SLOT = _os.environ.get("BERNINI_EXPERT_SLOT") == "1" and not _BLOCK_STREAM
+
+
+def _r9700_tensors(m):
+    return [p.data for p in m.parameters()] + list(m.buffers())
+
+
+def _r9700_overwrite(dst_module, src_tensors):
+    dst = _r9700_tensors(dst_module)
+    assert len(dst) == len(src_tensors)
+    for d, t in zip(dst, src_tensors):
+        assert d.shape == t.shape and d.dtype == t.dtype, (d.shape, t.shape, d.dtype, t.dtype)
+        d.copy_(t)
+
+
 class GEN_Wanx22(nn.Module):
     """Dual-expert (high-noise / low-noise) Wan2.2 transformer with guidance."""
 
     def __init__(self, config):
         super().__init__()
         self.config = config
-        self.switch_dit_boundary = config.switch_dit_boundary
+        self.switch_dit_boundary = float(os.environ.get("BERNINI_SWITCH_BOUNDARY", config.switch_dit_boundary))
         self.model_id_or_path = getattr(config, "wan22_base", None) or getattr(config, "base_dir", None)
         self.transformer_config_path = getattr(config, "transformer_config_path", None)
         self.transformer_2_config_path = getattr(config, "transformer_2_config_path", None)
@@ -167,9 +207,10 @@ class GEN_Wanx22(nn.Module):
                     use_src_id_rotary_emb=config.use_src_id_rotary_emb,
                 )
             else:
-                self.transformer = WanTransformer3DModel.from_pretrained(
+                self.transformer = _r9700_cached(WanTransformer3DModel, self.model_id_or_path, "transformer", common) or WanTransformer3DModel.from_pretrained(
                     self.model_id_or_path, subfolder="transformer", **common
                 )
+                self.transformer = _r9700_q(self.transformer)
             self.config.text_dim = self.transformer.config.text_dim
             self.rope = self.transformer.rope
         if config.skip_transformer_2:
@@ -182,9 +223,10 @@ class GEN_Wanx22(nn.Module):
                     use_src_id_rotary_emb=config.use_src_id_rotary_emb,
                 )
             else:
-                self.transformer_2 = WanTransformer3DModel.from_pretrained(
+                self.transformer_2 = _r9700_cached(WanTransformer3DModel, self.model_id_or_path, "transformer_2", common) or WanTransformer3DModel.from_pretrained(
                     self.model_id_or_path, subfolder="transformer_2", **common
                 )
+                self.transformer_2 = _r9700_q(self.transformer_2)
             self.config.text_dim = self.transformer_2.config.text_dim
             self.rope = self.transformer_2.rope
 
@@ -204,6 +246,8 @@ class GEN_Wanx22(nn.Module):
     def shared_step(self, model_id, noisy_latents, timesteps, cond_embeds, rotary_embs,
                     batch_vae_seqlen=None, batch_text_seqlen=None, **kwargs):
         cur_transformer = self.transformer if model_id == "transformer_1" else self.transformer_2
+        if _EXPERT_SLOT and getattr(self, "_slot_holds", 0):
+            cur_transformer = self.transformer  # the VRAM slot; its weights are whichever expert was copied in
         if cur_transformer is None:
             cur_transformer = self.transformer
         assert cur_transformer is not None
@@ -345,9 +389,23 @@ class GEN_Wanx22(nn.Module):
         noisy_vae_latent = rearrange(noise, "b c t (h ph) (w pw) -> b (t h w) (ph pw c)", ph=2, pw=2)
         noisy_vae_latent = noisy_vae_latent.to(device)
 
+        if _BLOCK_STREAM and not hasattr(self, "_streamer"):
+            import sys
+            sys.path.insert(0, (_os.environ.get("BERNINI_R9700_ROOT") or _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))))
+            from r9700.stream import BlockStreamer
+            object.__setattr__(self, "_streamer", BlockStreamer(
+                {"transformer_1": self.transformer, "transformer_2": self.transformer_2}, device))
+        _slot = _EXPERT_SLOT and self.transformer is not None and self.transformer_2 is not None
+        if _slot and not hasattr(self, "_t1_master"):
+            self.transformer.to("cpu")
+            self._t1_master = _r9700_tensors(self.transformer)  # expert 1's RAM tensors stay alive after .to(device)
+            self._slot_holds = 1
         self.transformer.to(device)
         if self.transformer_2 is not None:
             self.transformer_2.to("cpu")
+        if _slot and self._slot_holds != 1:
+            _r9700_overwrite(self.transformer, self._t1_master)
+            self._slot_holds = 1
         torch.cuda.empty_cache()
         switched = False
 
@@ -370,15 +428,19 @@ class GEN_Wanx22(nn.Module):
             uncond_text = uncond_embeds_t1 if t >= boundary_timestep else uncond_embeds_t2
 
             if t < boundary_timestep and not switched and self.transformer_2 is not None:
-                self.transformer.to("cpu")
-                torch.cuda.empty_cache()
-                self.transformer_2.to(device)
+                if _slot:
+                    _r9700_overwrite(self.transformer, _r9700_tensors(self.transformer_2))
+                    self._slot_holds = 2
+                else:
+                    self.transformer.to("cpu")
+                    torch.cuda.empty_cache()
+                    self.transformer_2.to(device)
                 switched = True
                 omega_vid *= omega_scale
                 omega_img *= omega_scale
                 omega_txt *= omega_scale
 
-            cur_transformer = self.transformer_2 if switched else self.transformer
+            cur_transformer = self.transformer if _slot else (self.transformer_2 if switched else self.transformer)
 
             # ----------------------------------------------------------------
             # Build conditioning combos. Each combo = condition tokens + the
@@ -475,6 +537,16 @@ class GEN_Wanx22(nn.Module):
             noisy_latent, noisy_rotary = cur_transformer.patch_vae_latent(unpacked_noisy_latent, source_id=0)
             noisy_len = noisy_latent.shape[1]
             noisy_mask = torch.ones(noisy_len, device=device, dtype=torch.bool)
+            _full_n = noisy_len
+            _eidx = None
+            if _EDIT_MASK_PATH:  # R9700 experiment: denoise only the masked target tokens
+                _m = torch.load(_EDIT_MASK_PATH).to(device).flatten()
+                assert _m.numel() == _full_n, (_m.numel(), _full_n)
+                _eidx = _m.nonzero().squeeze(1)
+                noisy_latent = noisy_latent[:, _eidx]
+                noisy_rotary = noisy_rotary.index_select(2, _eidx)
+                noisy_len = int(_eidx.numel())
+                noisy_mask = torch.ones(noisy_len, device=device, dtype=torch.bool)
 
             def _assemble(cond_lats, cond_rots, cond_msks, cond_len):
                 return (
@@ -484,10 +556,13 @@ class GEN_Wanx22(nn.Module):
                     cond_len + noisy_len,
                 )
 
-            none_inp, none_rot, none_msk, none_total = _assemble([], [], [], 0)
-            v_inp, v_rot, v_msk, v_total = _assemble(v_latents, v_rotary, v_masks, v_len)
-            i_inp, i_rot, i_msk, i_total = _assemble(i_latents, i_rotary, i_masks, i_len)
-            vi_inp, vi_rot, vi_msk, vi_total = _assemble(vi_latents, vi_rotary, vi_masks, vi_len)
+            # R9700 port: only concatenate the combos this guidance mode reads.
+            _no = (None, None, None, 0)
+            _gm = guidance_mode
+            none_inp, none_rot, none_msk, none_total = _assemble([], [], [], 0) if _gm in ("rv2v", "v2v_chain", "t2v", "t2v_apg", "r2v_apg") else _no
+            v_inp, v_rot, v_msk, v_total = _assemble(v_latents, v_rotary, v_masks, v_len) if _gm in ("rv2v", "v2v_chain") else _no
+            i_inp, i_rot, i_msk, i_total = _assemble(i_latents, i_rotary, i_masks, i_len) if _gm == "r2v_apg" else _no
+            vi_inp, vi_rot, vi_msk, vi_total = _assemble(vi_latents, vi_rotary, vi_masks, vi_len) if _gm in ("rv2v", "v2v", "v2v_chain", "v2v_apg", "cond") else _no
 
             timestep = t.expand(1)
 
@@ -501,7 +576,12 @@ class GEN_Wanx22(nn.Module):
                     batch_vae_seqlen=[total],
                     batch_text_seqlen=[text_emb.shape[1]],
                 )
-                return pred[:, msk, :]
+                out = pred[:, msk, :]
+                if _eidx is not None:
+                    full = out.new_zeros(out.shape[0], _full_n, out.shape[2])
+                    full[:, _eidx] = out
+                    out = full
+                return out
 
             # ----------------------------------------------------------------
             # Guidance.
@@ -599,6 +679,10 @@ class GEN_Wanx22(nn.Module):
                 )
                 noise_pred = _to_packed((noisy_r - x_guided) / sigma_apg, shape)
 
+            elif guidance_mode == "cond":
+                # R9700 port: guidance-distilled weights, one conditional forward per step.
+                noise_pred = _fwd(vi_inp, vi_rot, vi_msk, vi_total, cond_text)
+
             else:
                 raise ValueError(
                     f"Unknown guidance_mode='{guidance_mode}'. Expected one of: "
@@ -612,6 +696,13 @@ class GEN_Wanx22(nn.Module):
 
             progress_bar.update(1)
 
+        if (_EDIT_MASK_PATH or _EDIT_DUMP) and target_video_latents:
+            _src = rearrange(target_video_latents[0].to(noisy_vae_latent), "b c t (h ph) (w pw) -> b (t h w) (ph pw c)", ph=2, pw=2)
+            if _EDIT_DUMP:
+                torch.save({"final": noisy_vae_latent.float().cpu(), "src": _src.float().cpu(), "shape": tuple(shape)}, _EDIT_DUMP)
+            if _EDIT_MASK_PATH:
+                _keep = ~torch.load(_EDIT_MASK_PATH).to(noisy_vae_latent.device).flatten()
+                noisy_vae_latent[:, _keep] = _src[:, _keep]
         return _to_spatial(noisy_vae_latent, shape)
 
     @torch.no_grad()
