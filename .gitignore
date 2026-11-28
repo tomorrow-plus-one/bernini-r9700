@@ -22,3 +22,9 @@ results/
 *.ckpt
 
 .DS_Store
+
+# r9700 port: local data
+work/
+logs/
+pretrained_models/
+cases/input/
