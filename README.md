@@ -1,3 +1,9 @@
+> [!NOTE]
+> **This is an unofficial port, not the official Bernini repository.**
+> It runs Bernini-R 14B on a single 32 GB Radeon GPU under Windows/ROCm (int8 weights, block streaming, fused HIP kernels),
+> maintained by Tomorrow+1. What changed, measured numbers and known problems: **[R9700.md](R9700.md)** / 日本語: **[R9700.ja.md](R9700.ja.md)**.
+> The official project is [bytedance/Bernini](https://github.com/bytedance/Bernini). Everything below this note is the upstream README, unchanged.
+
 <div align="center">
 
 <img src="assets/bernini-icon.png" width="560" alt="Bernini"/>
