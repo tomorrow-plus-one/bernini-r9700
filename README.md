@@ -2,7 +2,21 @@
 > **This is an unofficial port, not the official Bernini repository.**
 > It runs Bernini-R 14B on a single 32 GB Radeon GPU under Windows/ROCm (int8 weights, block streaming, fused HIP kernels),
 > maintained by Tomorrow+1. What changed, measured numbers and known problems: **[R9700.md](R9700.md)** / 日本語: **[R9700.ja.md](R9700.ja.md)**.
-> The official project is [bytedance/Bernini](https://github.com/bytedance/Bernini). Everything below this note is the upstream README, unchanged.
+> The official project is [bytedance/Bernini](https://github.com/bytedance/Bernini). Everything below this note is the upstream README (one pointer line added under Installation).
+
+**Running on a Radeon (this port)?** The upstream installation below targets NVIDIA/CUDA. For this port, follow
+[R9700.md → Setup (Windows)](R9700.md#setup-windows) instead / 日本語: [R9700.ja.md → セットアップ](R9700.ja.md#セットアップwindows).
+
+| | Upstream (below) | This port |
+| --- | --- | --- |
+| GPU | NVIDIA, H100 recommended | AMD Radeon AI PRO R9700 32 GB (tested); other GPUs untested |
+| OS | not stated (Linux-style commands) | Windows 11 (native) |
+| CUDA toolkit | 12.6 | not used (ROCm 10.1 runtime comes with the PyTorch wheel) |
+| PyTorch | `torch==2.7.1+cu126` | `torch[device-gfx1201]==2.14.0+rocm10.1.0` |
+| FlashAttention | recommended | not needed (PyTorch SDPA) |
+| Models covered | Bernini and Bernini-R | Bernini-R 14B renderer only |
+
+---
 
 <div align="center">
 
@@ -65,6 +79,8 @@ Both families share the same task interface: `t2i`, `i2i`, `t2v`, `v2v`,
 `rv2v`, and `r2v`.
 
 ## 📦 Installation
+
+> **Radeon / ROCm (this port):** skip this section and use [R9700.md → Setup (Windows)](R9700.md#setup-windows).
 
 ### Requirements
 
